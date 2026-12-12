@@ -6,7 +6,7 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>$(TeamIdentifierPrefix)dev.noppe.CIFilterCam</string>
+		<string>$(TeamIdentifierPrefix)com.jamin42.CIFilterCam</string>
 	</array>
 	<key>com.apple.security.device.camera</key>
 	<true/>

@@ -5,7 +5,7 @@
 	<key>CMIOExtension</key>
 	<dict>
 		<key>CMIOExtensionMachServiceName</key>
-		<string>$(TeamIdentifierPrefix)dev.noppe.CIFilterCam</string>
+		<string>$(TeamIdentifierPrefix)com.jamin42.CIFilterCam</string>
 	</dict>
 	<key>NSSystemExtensionUsageDescription</key>
 	<string>Adds the FlipCam virtual camera, which shows your webcam rotated or flipped.</string>
