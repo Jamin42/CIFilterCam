@@ -8,8 +8,8 @@
 		<string>$(TeamIdentifierPrefix)dev.noppe.CIFilterCam</string>
 	</dict>
 	<key>NSSystemExtensionUsageDescription</key>
-	<string></string>
+	<string>Adds the FlipCam virtual camera, which shows your webcam rotated or flipped.</string>
 	<key>NSCameraUsageDescription</key>
-	<string></string>
+	<string>FlipCam reads your webcam to rotate or flip its image.</string>
 </dict>
 </plist>

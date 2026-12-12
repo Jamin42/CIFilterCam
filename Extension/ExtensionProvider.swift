@@ -15,7 +15,9 @@ import IOKit.audio
 import Shared
 import os.log
 
-let kFrameRate: Int = 60
+let kFrameRate: Int = 30
+let kOutputWidth: Int32 = 1920
+let kOutputHeight: Int32 = 1080
 
 // MARK: -
 
@@ -29,11 +31,17 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
   private var _bufferPool: CVPixelBufferPool!
 
-  var filter: Filter = .sepiaTone
+  var filter: Filter = .none
+
+  var orientation: Orientation = .rotate180
 
   let ciContext = CIContext()
 
-  var isBypass: Bool = true
+  /// When true, colour filters are skipped. Orientation is ALWAYS applied.
+  var isBypass: Bool = false
+
+  /// Camera uniqueID chosen in the app; `noneDeviceID` means auto-pick.
+  var selectedDeviceID: String = noneDeviceID
 
   var input: AVCaptureDeviceInput? = nil {
     didSet {
@@ -41,22 +49,47 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
       if let oldValue = oldValue {
         session.removeInput(oldValue)
       }
-      if let newValue = input {
+      if let newValue = input, session.canAddInput(newValue) {
         session.addInput(newValue)
+      }
+      if session.canSetSessionPreset(.hd1920x1080) {
+        session.sessionPreset = .hd1920x1080
       }
       session.commitConfiguration()
     }
   }
 
-  func findCaptureDevice(by id: String) -> AVCaptureDeviceInput? {
+  private func physicalDevices() -> [AVCaptureDevice] {
     let discoverySession = AVCaptureDevice.DiscoverySession(
       deviceTypes: [.builtInWideAngleCamera, .externalUnknown, .deskViewCamera],
       mediaType: .video,
       position: .unspecified
     )
-    let devices = discoverySession.devices
-    guard let device = devices.first(where: { $0.uniqueID == id }) else { return nil }
-    return try? AVCaptureDeviceInput(device: device)
+    return discoverySession.devices.filter { $0.modelID != extensionCameraModelID }
+  }
+
+  /// Explicit choice from the app wins; otherwise prefer the C922, then any external camera.
+  func resolveCaptureDevice() -> AVCaptureDevice? {
+    let devices = physicalDevices()
+    if let chosen = devices.first(where: { $0.uniqueID == selectedDeviceID }) {
+      return chosen
+    }
+    return devices.first(where: { $0.localizedName.contains(preferredCameraNameHint) })
+      ?? devices.first(where: { $0.deviceType == .externalUnknown })
+  }
+
+  func refreshInput() {
+    guard let device = resolveCaptureDevice() else {
+      os_log(.error, "FlipCam: no physical camera found")
+      return
+    }
+    if input?.device.uniqueID == device.uniqueID { return }
+    do {
+      input = try AVCaptureDeviceInput(device: device)
+      os_log(.info, "FlipCam: using camera %{public}@", device.localizedName)
+    } catch {
+      os_log(.error, "FlipCam: cannot open camera: %{public}@", error.localizedDescription)
+    }
   }
 
   lazy var output: AVCaptureVideoDataOutput = {
@@ -64,6 +97,7 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
     output.videoSettings = [
       kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
     ]
+    output.alwaysDiscardsLateVideoFrames = true
     output.setSampleBufferDelegate(self, queue: .main)
     session.beginConfiguration()
     session.addOutput(output)
@@ -76,11 +110,11 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
   init(localizedName: String) {
 
     super.init()
-    let deviceID = UUID()  // replace this with your device UUID
+    let deviceID = UUID(uuidString: "6F1D2B7A-3C4E-4F5A-9B8C-0D1E2F3A4B5C")!  // stable so apps remember the camera
     self.device = CMIOExtensionDevice(
       localizedName: localizedName, deviceID: deviceID, legacyDeviceID: nil, source: self)
 
-    let dims = CMVideoDimensions(width: 1920, height: 1080)
+    let dims = CMVideoDimensions(width: kOutputWidth, height: kOutputHeight)
     CMVideoFormatDescriptionCreate(
       allocator: kCFAllocatorDefault, codecType: kCVPixelFormatType_32BGRA, width: dims.width,
       height: dims.height, extensions: nil, formatDescriptionOut: &_videoDescription)
@@ -98,9 +132,10 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
       maxFrameDuration: CMTime(value: 1, timescale: Int32(kFrameRate)),
       minFrameDuration: CMTime(value: 1, timescale: Int32(kFrameRate)), validFrameDurations: nil)
 
-    let videoID = UUID()  // replace this with your video UUID
+    let videoID = UUID(uuidString: "A1B2C3D4-E5F6-4789-8ABC-DEF012345678")!
     _streamSource = ExtensionStreamSource(
-      localizedName: "CIFilterCam.Video", streamID: videoID, streamFormat: videoStreamFormat,
+      localizedName: "\(virtualCameraName).Video", streamID: videoID,
+      streamFormat: videoStreamFormat,
       device: device)
     do {
       try device.addStream(_streamSource.stream)
@@ -113,21 +148,25 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
   }
 
   func observeSettings() {
-    Task {
+    Task { @MainActor in
       for await isBypass in Defaults.updates(.isBypass) {
         self.isBypass = isBypass
       }
     }
-    Task {
+    Task { @MainActor in
       for await uniqID in Defaults.updates(.deviceID) {
-        if let deviceInput = findCaptureDevice(by: uniqID) {
-          self.input = deviceInput
-        }
+        self.selectedDeviceID = uniqID
+        self.refreshInput()
       }
     }
-    Task {
+    Task { @MainActor in
       for await filter in Defaults.updates(.filter) {
         self.filter = filter
+      }
+    }
+    Task { @MainActor in
+      for await orientation in Defaults.updates(.orientation) {
+        self.orientation = orientation
       }
     }
   }
@@ -158,11 +197,38 @@ class ExtensionDeviceSource: NSObject, CMIOExtensionDeviceSource {
   }
 
   func startStreaming() {
-    session.startRunning()
+    DispatchQueue.main.async {
+      // Camera may have been plugged in after the extension launched.
+      self.refreshInput()
+      self.session.startRunning()
+    }
   }
 
   func stopStreaming() {
-    session.stopRunning()
+    DispatchQueue.main.async {
+      self.session.stopRunning()
+    }
+  }
+
+  /// Orients/filters `source`, scales it to the advertised output size and renders
+  /// into a fresh pool buffer (never in place: a rotation reading and writing the
+  /// same buffer tears).
+  func process(_ source: CVImageBuffer) -> CVPixelBuffer? {
+    var image = orientation.apply(to: CIImage(cvImageBuffer: source))
+    if !isBypass, let filtered = filter.apply(to: image) {
+      image = filtered.cropped(to: image.extent)
+    }
+    let sx = CGFloat(kOutputWidth) / image.extent.width
+    let sy = CGFloat(kOutputHeight) / image.extent.height
+    if sx != 1 || sy != 1 {
+      image = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+    }
+    var out: CVPixelBuffer?
+    guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _bufferPool, &out) == kCVReturnSuccess,
+      let out
+    else { return nil }
+    ciContext.render(image, to: out)
+    return out
   }
 }
 
@@ -171,23 +237,32 @@ extension ExtensionDeviceSource: AVCaptureVideoDataOutputSampleBufferDelegate {
     _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
     from connection: AVCaptureConnection
   ) {
-    if isBypass {
-      _streamSource.stream.send(sampleBuffer, discontinuity: .time, hostTimeInNanoseconds: 0)
-      return
-    } else {
-      let inputImage = CIImage(cvImageBuffer: sampleBuffer.imageBuffer!)
-      if let outputImage = filter.apply(to: inputImage) {
-        ciContext.render(outputImage, to: sampleBuffer.imageBuffer!)
-      }
-      _streamSource.stream.send(sampleBuffer, discontinuity: .time, hostTimeInNanoseconds: 0)
-    }
+    guard let source = sampleBuffer.imageBuffer, let pixelBuffer = process(source) else { return }
+
+    var timing = CMSampleTimingInfo()
+    CMSampleBufferGetSampleTimingInfo(sampleBuffer, at: 0, timingInfoOut: &timing)
+
+    var format: CMFormatDescription?
+    CMVideoFormatDescriptionCreateForImageBuffer(
+      allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &format)
+    guard let format else { return }
+
+    var outBuffer: CMSampleBuffer?
+    CMSampleBufferCreateReadyWithImageBuffer(
+      allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescription: format,
+      sampleTiming: &timing, sampleBufferOut: &outBuffer)
+    guard let outBuffer else { return }
+
+    let pts = timing.presentationTimeStamp
+    let hostNanos = pts.isValid ? UInt64(max(0, CMTimeGetSeconds(pts)) * Double(NSEC_PER_SEC)) : 0
+    _streamSource.stream.send(outBuffer, discontinuity: [], hostTimeInNanoseconds: hostNanos)
   }
 
   func captureOutput(
     _ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
     from connection: AVCaptureConnection
   ) {
-    _streamSource.stream.send(sampleBuffer, discontinuity: .sampleDropped, hostTimeInNanoseconds: 0)
+    // Dropped frames are simply skipped; the next good frame follows.
   }
 }
 
@@ -294,7 +369,7 @@ class ExtensionProviderSource: NSObject, CMIOExtensionProviderSource {
     super.init()
 
     provider = CMIOExtensionProvider(source: self, clientQueue: clientQueue)
-    deviceSource = ExtensionDeviceSource(localizedName: "CIFilterCam (Swift)")
+    deviceSource = ExtensionDeviceSource(localizedName: virtualCameraName)
 
     do {
       try provider.addDevice(deviceSource.device)
@@ -325,7 +400,7 @@ class ExtensionProviderSource: NSObject, CMIOExtensionProviderSource {
 
     let providerProperties = CMIOExtensionProviderProperties(dictionary: [:])
     if properties.contains(.providerManufacturer) {
-      providerProperties.manufacturer = "CIFilterCam Manufacturer"
+      providerProperties.manufacturer = "FlipCam"
     }
     return providerProperties
   }

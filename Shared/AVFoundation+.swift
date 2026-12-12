@@ -1,7 +1,7 @@
 import AVFoundation
 
 extension AVCaptureDevice.DiscoverySession {
-  public static func extensionDevice() -> AVCaptureDevice {
+  public static func extensionDevice() -> AVCaptureDevice? {
     // https://developer.apple.com/documentation/coremediaio/creating_a_camera_extension_with_core_media_i_o
     let discoverySession = AVCaptureDevice.DiscoverySession(
       deviceTypes: [.externalUnknown],
@@ -9,8 +9,7 @@ extension AVCaptureDevice.DiscoverySession {
       position: .unspecified
     )
     let devices = discoverySession.devices
-    let device = devices.first(where: { $0.modelID == extensionCameraModelID })!
-    return device
+    return devices.first(where: { $0.modelID == extensionCameraModelID })
   }
 
   public static func devicesWithoutExtension() -> [AVCaptureDevice] {

@@ -25,6 +25,16 @@ struct ControllView: View {
           }
         }
 
+        GridRow {
+          Picker(selection: viewModel.$orientation) {
+            ForEach(Orientation.allCases) { orientation in
+              Text(orientation.rawValue).tag(orientation)
+            }
+          } label: {
+            Text("Orientation:")
+          }
+        }
+
         HStack {
           Picker(selection: viewModel.$filter) {
             ForEach(viewModel.filters, id: \.id) { filter in
@@ -59,11 +69,13 @@ class ControlViewModel: NSObject, ObservableObject {
 
   @Default(.isBypass) var isBypass
   @Default(.filter) var filter: Filter
+  @Default(.orientation) var orientation: Orientation
   let filters: [Filter] = Filter.allCases
 
-  let input: AVCaptureDeviceInput = {
-    let device = AVCaptureDevice.DiscoverySession.extensionDevice()
-    return try! AVCaptureDeviceInput(device: device)
+  /// Nil until the extension is installed and approved.
+  let input: AVCaptureDeviceInput? = {
+    guard let device = AVCaptureDevice.DiscoverySession.extensionDevice() else { return nil }
+    return try? AVCaptureDeviceInput(device: device)
   }()
 
   let output: AVCaptureVideoDataOutput = {
@@ -76,7 +88,7 @@ class ControlViewModel: NSObject, ObservableObject {
 
   lazy var session: AVCaptureSession = {
     var session = AVCaptureSession()
-    session.addInput(input)
+    if let input { session.addInput(input) }
     output.setSampleBufferDelegate(self, queue: .main)
     session.addOutput(output)
     return session
